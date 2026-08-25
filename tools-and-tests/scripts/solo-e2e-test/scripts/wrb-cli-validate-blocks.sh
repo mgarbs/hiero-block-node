@@ -110,7 +110,9 @@ function do_validate {
         --no-resume \
         "${LOCAL_BLOCKS_DIR}/live" 2>&1) || rc=$?
 
-    echo "$output"
+    # See wrb-cli-wrap-and-compare.sh: a failed write of a large output must not
+    # fail the test; the VALIDATION FAILED check below reads the variable.
+    printf '%s\n' "$output" || true
 
     # Clean up extracted blocks
     log "Cleaning up extracted blocks..."

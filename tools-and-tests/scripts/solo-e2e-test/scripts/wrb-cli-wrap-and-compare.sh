@@ -795,7 +795,11 @@ EOF
         --network other \
         --skip-block-number-validation 2>&1) || rc=$?
 
-    echo "$wrap_output"
+    # The || true is what keeps a large write hitting EAGAIN on a slow CI stdout
+    # pipe from failing the test; the status that matters is in rc, and the greps
+    # below read the variable, not the terminal. printf is for not mangling
+    # backslashes in the output.
+    printf '%s\n' "$wrap_output" || true
 
     if [[ ${rc} -ne 0 ]]; then
         # Check if this is a block number mismatch error
@@ -839,7 +843,7 @@ EOF
                     --network other \
                     --skip-block-number-validation 2>&1) || rc=$?
 
-                echo "$wrap_output"
+                printf '%s\n' "$wrap_output" || true
 
                 if [[ ${rc} -ne 0 ]]; then
                     log "ERROR: Wrapping failed again after metadata correction with exit code ${rc}"
