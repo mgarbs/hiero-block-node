@@ -25,6 +25,7 @@ import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import org.hiero.block.api.BlockEnd;
 import org.hiero.block.api.BlockItemSet;
 import org.hiero.block.api.BlockStreamPublishServiceInterface.BlockStreamPublishServiceClient;
@@ -141,8 +142,15 @@ public class BackfillMultiportSourceTests {
         try (BlockNodeClient client = new BlockNodeClient(
                 source, GRPC_TIMEOUT_MS, false, MAX_INCOMING_BUFFER_SIZE, MAX_PROTOBUF_MESSAGE_SIZE, null)) {
             // Server-status RPC must reach the dedicated status port and report the stored range.
-            final ServerStatusDetailResponse status = client.getBlockNodeServiceClient()
+            final long deadline = System.currentTimeMillis() + 5_000L;
+            ServerStatusDetailResponse status = client.getBlockNodeServiceClient()
                     .serverStatusDetail(ServerStatusRequest.newBuilder().build());
+            // await available ranges to be updated
+            while (status.availableRanges().isEmpty() && System.currentTimeMillis() < deadline) {
+                status = client.getBlockNodeServiceClient()
+                        .serverStatusDetail(ServerStatusRequest.newBuilder().build());
+                LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(50));
+            }
             assertThat(status.availableRanges()).anySatisfy(range -> {
                 assertThat(range.rangeStart()).isEqualTo(0L);
                 assertThat(range.rangeEnd()).isEqualTo((long) LAST_BLOCK_NUMBER);
@@ -156,14 +164,18 @@ public class BackfillMultiportSourceTests {
     }
 
     /// Publishes blocks 0..{@link #LAST_BLOCK_NUMBER}, chained by block hash, on the given port and
-    /// awaits an acknowledgement for each.
+    /// awaits an acknowledgement covering the last block. Acknowledgements are watermark-coalesced by
+    /// the server (an ack for block N implicitly acks all blocks below N), so fewer acks than blocks
+    /// may arrive; waiting for a fixed per-block count would flake (#3401).
     private void publishBlocks(final int port) throws InterruptedException {
         final BlockStreamPublishServiceClient publishClient =
                 new BlockStreamPublishServiceClient(createGrpcClientForPort(port), OPTIONS);
         final ResponsePipelineUtils<PublishStreamResponse> observer = new ResponsePipelineUtils<>();
         final Pipeline<? super PublishStreamRequest> stream = publishClient.publishBlockStream(observer);
 
-        final AtomicReference<CountDownLatch> ackLatch = observer.setAndGetOnNextLatch(LAST_BLOCK_NUMBER + 1);
+        final AtomicReference<CountDownLatch> ackLatch = observer.setAndGetOnMatchLatch(
+                response -> response.response().kind() == PublishStreamResponse.ResponseOneOfType.ACKNOWLEDGEMENT
+                        && response.acknowledgement().blockNumber() >= LAST_BLOCK_NUMBER);
         Bytes previousBlockHash = null;
         for (long blockNumber = 0; blockNumber <= LAST_BLOCK_NUMBER; blockNumber++) {
             final BlockItem[] items = BlockItemBuilderUtils.createSimpleBlockWithNumber(blockNumber, previousBlockHash);
@@ -177,7 +189,10 @@ public class BackfillMultiportSourceTests {
         }
 
         ackLatch.get().await(AWAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-        assertEquals(0, ackLatch.get().getCount(), "Timed out waiting for publish acknowledgements");
+        assertEquals(
+                0,
+                ackLatch.get().getCount(),
+                "Timed out waiting for a publish acknowledgement of block >= " + LAST_BLOCK_NUMBER);
         stream.closeConnection();
         publishClient.close();
     }
